@@ -448,20 +448,28 @@ func encodeEmbedding(embedding []float32) []byte {
 	return buf
 }
 
-// decodeEmbedding deserializes an embedding blob. Tries binary first, falls back to JSON
-// for backwards compatibility with older indexes.
+// decodeEmbedding deserializes an embedding blob. Tries JSON first if the blob
+// starts with '[', but falls back to the compact binary representation (used
+// since v0.9.0) when the JSON parse fails — this handles the case where a
+// little-endian float32 happens to begin with the byte 0x5B ('[').
 func decodeEmbedding(blob []byte) ([]float32, error) {
-	if len(blob) > 0 && len(blob)%4 == 0 && blob[0] != '[' {
-		n := len(blob) / 4
-		result := make([]float32, n)
-		for i := range n {
-			result[i] = math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
-		}
-		return result, nil
+	if len(blob) == 0 {
+		return nil, nil
 	}
-	var result []float32
-	if err := json.Unmarshal(blob, &result); err != nil {
-		return nil, err
+	if blob[0] == '[' {
+		var result []float32
+		if err := json.Unmarshal(blob, &result); err == nil {
+			return result, nil
+		}
+		// Not actually JSON — treat as compact binary below.
+	}
+	if len(blob)%4 != 0 {
+		return nil, fmt.Errorf("embedding blob length %d is not a multiple of 4", len(blob))
+	}
+	n := len(blob) / 4
+	result := make([]float32, n)
+	for i := 0; i < n; i++ {
+		result[i] = math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
 	}
 	return result, nil
 }

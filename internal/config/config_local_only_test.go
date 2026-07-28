@@ -177,6 +177,11 @@ func TestLoadFromEnvLlamaCPPLocalOnlyOverrides(t *testing.T) {
 
 func TestLoadFromEnvHTTPDefaults(t *testing.T) {
 	t.Setenv("MCP_ROOT", ".")
+	// The environment may already carry MCP session overrides; force the
+	// defaults so this test is deterministic.
+	t.Setenv("MCP_SESSION_IDLE_TIMEOUT", "10m")
+	t.Setenv("MCP_SESSION_CHECKPOINT_INTERVAL", "30m")
+	t.Setenv("MCP_SESSION_MIN_EVENTS", "2")
 
 	cfg, err := LoadFromEnv()
 	if err != nil {
