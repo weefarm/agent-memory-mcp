@@ -1,6 +1,7 @@
 package vectorstore
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"path/filepath"
@@ -714,4 +715,46 @@ func TestCleanOrphans_KeywordIndexUpdated(t *testing.T) {
 func TestStoreInterfaceCompliance(t *testing.T) {
 	// Verify that SQLiteStore implements the Store interface
 	var _ Store = (*SQLiteStore)(nil)
+}
+
+func TestDecodeEmbedding_BinaryStartingWithBracket(t *testing.T) {
+	// A valid little-endian float32 can begin with 0x5B ('['). The decoder
+	// must not misidentify this as a JSON array and fail.
+	original := []float32{math.Float32frombits(0x0000005B), 0, 0}
+	blob := encodeEmbedding(original)
+	if blob[0] != '[' {
+		t.Fatalf("test setup: expected first byte to be '[', got %q", blob[0])
+	}
+	decoded, err := decodeEmbedding(blob)
+	if err != nil {
+		t.Fatalf("decodeEmbedding: %v", err)
+	}
+	if len(decoded) != len(original) {
+		t.Fatalf("len(decoded) = %d, want %d", len(decoded), len(original))
+	}
+	for i := range original {
+		if decoded[i] != original[i] {
+			t.Fatalf("decoded[%d] = %v, want %v", i, decoded[i], original[i])
+		}
+	}
+}
+
+func TestDecodeEmbedding_JSON(t *testing.T) {
+	original := []float32{0.1, 0.2, 0.3}
+	blob, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	decoded, err := decodeEmbedding(blob)
+	if err != nil {
+		t.Fatalf("decodeEmbedding: %v", err)
+	}
+	if len(decoded) != len(original) {
+		t.Fatalf("len(decoded) = %d, want %d", len(decoded), len(original))
+	}
+	for i := range original {
+		if decoded[i] != original[i] {
+			t.Fatalf("decoded[%d] = %v, want %v", i, decoded[i], original[i])
+		}
+	}
 }
