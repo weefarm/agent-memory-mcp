@@ -19,11 +19,17 @@ import (
 // endpoint. The handler returns whatever JSON content the test puts on .body
 // — the openaiTripleExtractor will then unmarshal that as the triples
 // payload (chat.choices[0].message.content).
+//
+// For retry tests, .failures > 0 causes the first .failures requests to
+// return .status with .body; once the failure budget is exhausted, the
+// handler uses .successBody wrapped in the standard chat envelope.
 type fakeExtractorServer struct {
 	t            *testing.T
 	server       *httptest.Server
 	body         string
+	successBody  string
 	status       int
+	failures     int
 	calls        atomic.Int32
 	authReceived atomic.Value // string
 }
@@ -38,13 +44,25 @@ func newFakeExtractorServer(t *testing.T) *fakeExtractorServer {
 		f.calls.Add(1)
 		f.authReceived.Store(r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(f.status)
-		if f.status/100 != 2 {
-			_, _ = io.WriteString(w, f.body)
+
+		body := f.body
+		status := f.status
+		if f.failures > 0 {
+			// Burn one transient failure; the next call will use successBody.
+			f.failures--
+		} else if f.successBody != "" {
+			// Retry tests provide an explicit success payload once failures are exhausted.
+			body = f.successBody
+			status = http.StatusOK
+		}
+
+		w.WriteHeader(status)
+		if status/100 != 2 {
+			_, _ = io.WriteString(w, body)
 			return
 		}
 		// Wrap configured body in a chat-completions envelope.
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":`+strconvQuote(f.body)+`}}]}`)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":`+strconvQuote(body)+`}}]}`)
 	})
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)
@@ -150,15 +168,44 @@ func TestOpenAIExtractor_HTTPErrorPropagates(t *testing.T) {
 	srv.body = `{"error":"upstream broke"}`
 
 	extractor, err := NewOpenAIExtractor(OpenAIExtractorConfig{
-		BaseURL: srv.server.URL,
-		APIKey:  "k",
-		Model:   "m",
+		BaseURL:    srv.server.URL,
+		APIKey:     "k",
+		Model:      "m",
+		MaxRetries: 0,
 	}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewOpenAIExtractor: %v", err)
 	}
 	if _, err := extractor.Extract(t.Context(), &Memory{ID: "m1", Content: "x"}); err == nil {
 		t.Fatalf("expected error for 500 response, got nil")
+	}
+}
+
+func TestOpenAIExtractor_RetriesOnServerError(t *testing.T) {
+	srv := newFakeExtractorServer(t)
+	srv.status = http.StatusInternalServerError
+	srv.body = `{"error":"upstream broke"}`
+	srv.failures = 1
+	srv.successBody = `{"triples":[{"subj":"a","rel":"r","obj":"b"}]}`
+
+	extractor, err := NewOpenAIExtractor(OpenAIExtractorConfig{
+		BaseURL:    srv.server.URL,
+		APIKey:     "k",
+		Model:      "m",
+		MaxRetries: 2,
+	}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewOpenAIExtractor: %v", err)
+	}
+	got, err := extractor.Extract(t.Context(), &Memory{ID: "m1", Content: "x"})
+	if err != nil {
+		t.Fatalf("expected success after retry, got %v", err)
+	}
+	if len(got) != 1 || got[0].Subject != "a" {
+		t.Fatalf("unexpected triples: %v", got)
+	}
+	if srv.calls.Load() != 2 {
+		t.Fatalf("expected 2 calls (1 failure + 1 success), got %d", srv.calls.Load())
 	}
 }
 

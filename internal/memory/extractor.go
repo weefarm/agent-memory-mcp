@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -67,9 +69,10 @@ func (ms *Store) fanoutTripleExtraction(mem *Memory) {
 			}
 		}()
 		// Bound the per-memory extraction so a hung provider cannot leak
-		// goroutines indefinitely. 60s is generous for chat completions
-		// even on slow models like Sonnet/GPT-4 class.
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		// goroutines indefinitely. The http.Client enforces its own per-request
+		// timeout; this outer deadline is a backstop that covers retries plus
+		// a slow cold-loaded local model.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
 		triples, err := extractor.Extract(ctx, memCopy)
@@ -104,10 +107,12 @@ func (ms *Store) fanoutTripleExtraction(mem *Memory) {
 // OpenAI-compatible chat-completions extractor (DeepSeek, Together, Groq,
 // any /v1/chat/completions endpoint).
 type OpenAIExtractorConfig struct {
-	BaseURL string        // e.g. https://api.deepseek.com/v1
-	APIKey  string        // bearer token
-	Model   string        // e.g. deepseek-chat / qwen2.5-72b-instruct
-	Timeout time.Duration // per-request timeout, default 30s
+	BaseURL    string        // e.g. https://api.deepseek.com/v1
+	APIKey     string        // bearer token
+	Model      string        // e.g. deepseek-chat / qwen2.5-72b-instruct
+	Timeout    time.Duration // per-request timeout, default 120s
+	MaxRetries int           // number of retries after the first attempt; 0 means no retries
+	MaxTokens  int           // max completion tokens; 0 means use the package default
 }
 
 // NewOpenAIExtractor builds a TripleExtractor that calls an
@@ -128,7 +133,13 @@ func NewOpenAIExtractor(cfg OpenAIExtractorConfig, logger *zap.Logger) (TripleEx
 		return nil, fmt.Errorf("triple extractor: model required")
 	}
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 30 * time.Second
+		cfg.Timeout = 120 * time.Second
+	}
+	if cfg.MaxTokens <= 0 {
+		cfg.MaxTokens = 1024
+	}
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
 	}
 	if logger == nil {
 		logger = zap.NewNop()
@@ -165,6 +176,7 @@ type chatRequest struct {
 	Messages       []chatMessage     `json:"messages"`
 	ResponseFormat *responseFormat   `json:"response_format,omitempty"`
 	Temperature    float64           `json:"temperature"`
+	MaxTokens      int               `json:"max_tokens,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 }
 
@@ -209,72 +221,122 @@ func (e *openaiTripleExtractor) Extract(ctx context.Context, mem *Memory) ([]*Tr
 		},
 		ResponseFormat: &responseFormat{Type: "json_object"},
 		Temperature:    0,
+		MaxTokens:      e.cfg.MaxTokens,
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.cfg.BaseURL+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+e.cfg.APIKey)
-
-	resp, err := e.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call extractor: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("extractor http %d: %s", resp.StatusCode, truncateError(string(respBody)))
-	}
-
-	var chat chatResponse
-	if err := json.Unmarshal(respBody, &chat); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-	if chat.Error != nil && chat.Error.Message != "" {
-		return nil, fmt.Errorf("extractor error: %s", chat.Error.Message)
-	}
-	if len(chat.Choices) == 0 || chat.Choices[0].Message.Content == "" {
-		return nil, fmt.Errorf("extractor: empty completion")
-	}
-
-	var parsed extractedPayload
-	if err := json.Unmarshal([]byte(chat.Choices[0].Message.Content), &parsed); err != nil {
-		return nil, fmt.Errorf("decode triples: %w", err)
-	}
-	if len(parsed.Triples) == 0 {
-		return nil, nil
-	}
-
-	out := make([]*Triple, 0, len(parsed.Triples))
-	for _, raw := range parsed.Triples {
-		t := &Triple{
-			Subject:  strings.TrimSpace(raw.Subj),
-			Relation: strings.TrimSpace(raw.Rel),
-			Object:   strings.TrimSpace(raw.Obj),
-			MemoryID: mem.ID,
-			LinkType: LinkTypeExtracted,
-			Weight:   1,
+	var lastErr error
+	for attempt := 0; attempt <= e.cfg.MaxRetries; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt*2) * time.Second
+			e.logger.Warn("triple extraction retry after failure",
+				zap.String("memory_id", mem.ID),
+				zap.Int("attempt", attempt+1),
+				zap.Duration("delay", delay),
+				zap.Error(lastErr),
+			)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
 		}
-		// Reuse Triple.validate() so partial/empty rows from the LLM are
-		// skipped silently rather than failing the whole batch — the
-		// model occasionally drops a field, and one bad triple should
-		// not invalidate the rest of the response.
-		if err := t.validate(); err != nil {
-			continue
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.cfg.BaseURL+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			return nil, fmt.Errorf("build request: %w", err)
 		}
-		out = append(out, t)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+e.cfg.APIKey)
+
+		resp, err := e.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("call extractor: %w", err)
+			if e.isRetryableError(err) && attempt < e.cfg.MaxRetries {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("read response: %w", err)
+			if e.isRetryableError(err) && attempt < e.cfg.MaxRetries {
+				continue
+			}
+			return nil, lastErr
+		}
+		if resp.StatusCode/100 != 2 {
+			lastErr = fmt.Errorf("extractor http %d: %s", resp.StatusCode, truncateError(string(respBody)))
+			if e.isRetryableStatus(resp.StatusCode) && attempt < e.cfg.MaxRetries {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		var chat chatResponse
+		if err := json.Unmarshal(respBody, &chat); err != nil {
+			return nil, fmt.Errorf("decode response: %w", err)
+		}
+		if chat.Error != nil && chat.Error.Message != "" {
+			return nil, fmt.Errorf("extractor error: %s", chat.Error.Message)
+		}
+		if len(chat.Choices) == 0 || chat.Choices[0].Message.Content == "" {
+			return nil, fmt.Errorf("extractor: empty completion")
+		}
+
+		var parsed extractedPayload
+		if err := json.Unmarshal([]byte(chat.Choices[0].Message.Content), &parsed); err != nil {
+			return nil, fmt.Errorf("decode triples: %w", err)
+		}
+		if len(parsed.Triples) == 0 {
+			return nil, nil
+		}
+
+		out := make([]*Triple, 0, len(parsed.Triples))
+		for _, raw := range parsed.Triples {
+			t := &Triple{
+				Subject:  strings.TrimSpace(raw.Subj),
+				Relation: strings.TrimSpace(raw.Rel),
+				Object:   strings.TrimSpace(raw.Obj),
+				MemoryID: mem.ID,
+				LinkType: LinkTypeExtracted,
+				Weight:   1,
+			}
+			// Reuse Triple.validate() so partial/empty rows from the LLM are
+			// skipped silently rather than failing the whole batch — the
+			// model occasionally drops a field, and one bad triple should
+			// not invalidate the rest of the response.
+			if err := t.validate(); err != nil {
+				continue
+			}
+			out = append(out, t)
+		}
+		return out, nil
 	}
-	return out, nil
+
+	return nil, lastErr
+}
+
+func (e *openaiTripleExtractor) isRetryableError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+func (e *openaiTripleExtractor) isRetryableStatus(status int) bool {
+	return status >= 500 || status == 429 || status == 408
 }
 
 func buildExtractorUserMessage(mem *Memory) string {

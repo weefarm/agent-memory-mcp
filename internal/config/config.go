@@ -333,7 +333,7 @@ func readEnvValues() (envValues, error) {
 		tripleExtractorBaseURL:           EnvOrDefault("MCP_TRIPLE_EXTRACTOR_BASE_URL", ""),
 		tripleExtractorAPIKey:            EnvOrDefault("MCP_TRIPLE_EXTRACTOR_API_KEY", ""),
 		tripleExtractorModel:             EnvOrDefault("MCP_TRIPLE_EXTRACTOR_MODEL", ""),
-		tripleExtractorTimeout:           EnvOrDefault("MCP_TRIPLE_EXTRACTOR_TIMEOUT", "30s"),
+		tripleExtractorTimeout:           EnvOrDefault("MCP_TRIPLE_EXTRACTOR_TIMEOUT", "120s"),
 		jinaAPIKey:                       EnvOrDefault("JINA_API_KEY", ""),
 		openaiAPIKey:                     EnvOrDefault("OPENAI_API_KEY", ""),
 		openaiBaseURL:                    EnvOrDefault("OPENAI_BASE_URL", "https://api.openai.com/v1"),
@@ -507,7 +507,7 @@ func resolvePaths(ev envValues) (Config, error) {
 			BaseURL: ev.tripleExtractorBaseURL,
 			APIKey:  ev.tripleExtractorAPIKey,
 			Model:   ev.tripleExtractorModel,
-			Timeout: parseDurationOrDefault(ev.tripleExtractorTimeout, 30*time.Second),
+			Timeout: parseDurationOrDefault(ev.tripleExtractorTimeout, 120*time.Second),
 		},
 
 		HTTP: HTTPConfig{
