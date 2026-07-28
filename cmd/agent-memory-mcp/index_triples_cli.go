@@ -201,10 +201,11 @@ func buildIndexTriplesExtractor(cfg config.Config) (memory.TripleExtractor, erro
 		baseURL = cfg.Embeddings.OpenAIBaseURL
 	}
 	return memory.NewOpenAIExtractor(memory.OpenAIExtractorConfig{
-		BaseURL: baseURL,
-		APIKey:  apiKey,
-		Model:   cfg.TripleExtractor.Model,
-		Timeout: cfg.TripleExtractor.Timeout,
+		BaseURL:    baseURL,
+		APIKey:     apiKey,
+		Model:      cfg.TripleExtractor.Model,
+		Timeout:    cfg.TripleExtractor.Timeout,
+		MaxRetries: 2,
 	}, zap.NewNop())
 }
 
