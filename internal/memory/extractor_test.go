@@ -227,6 +227,41 @@ func TestNewOpenAIExtractor_RejectsMissingFields(t *testing.T) {
 	}
 }
 
+func TestOpenAIExtractor_HandlesNonStringTripleFields(t *testing.T) {
+	srv := newFakeExtractorServer(t)
+	srv.body = `{"triples":[
+		{"subj":"auth_service","rel":"depends_on","obj":["postgres","redis"]},
+		{"subj":"auth_service","rel":true,"obj":42},
+		{"subj":null,"rel":"orphan","obj":"missing_subj"},
+		{"subj":"x","rel":"emits","obj":{"nested":"value"}}
+	]}`
+
+	extractor, err := NewOpenAIExtractor(OpenAIExtractorConfig{
+		BaseURL: srv.server.URL,
+		APIKey:  "k",
+		Model:   "m",
+	}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewOpenAIExtractor: %v", err)
+	}
+	got, err := extractor.Extract(t.Context(), &Memory{ID: "m1", Content: "x"})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 valid triples, got %d: %+v", len(got), got)
+	}
+	if got[0].Object != "postgres, redis" {
+		t.Errorf("triple[0].Object = %q, want %q", got[0].Object, "postgres, redis")
+	}
+	if got[1].Relation != "true" || got[1].Object != "42" {
+		t.Errorf("triple[1] = %+v, want relation=true, object=42", got[1])
+	}
+	if got[2].Object != `{"nested":"value"}` {
+		t.Errorf("triple[2].Object = %q, want %q", got[2].Object, `{"nested":"value"}`)
+	}
+}
+
 // stubExtractor is a deterministic in-memory TripleExtractor for tests of
 // the async fan-out path. It records the memories it saw and lets tests
 // override the returned triples or simulate failure.
