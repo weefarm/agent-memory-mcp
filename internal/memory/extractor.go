@@ -200,12 +200,68 @@ type chatResponse struct {
 	} `json:"error,omitempty"`
 }
 
+// flexibleField accepts a JSON string, number, bool, null, array, or object
+// and normalizes it into a single string. This defends against LLMs that
+// occasionally return arrays (e.g. ["x","y"]) or nested values for subj/rel/obj
+// instead of the scalar strings the prompt asks for.
+type flexibleField string
+
+func (f *flexibleField) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = flexibleField(s)
+		return nil
+	}
+
+	var arr []flexibleField
+	if err := json.Unmarshal(data, &arr); err == nil {
+		parts := make([]string, 0, len(arr))
+		for _, v := range arr {
+			v = flexibleField(strings.TrimSpace(string(v)))
+			if v != "" {
+				parts = append(parts, string(v))
+			}
+		}
+		*f = flexibleField(strings.Join(parts, ", "))
+		return nil
+	}
+
+	var raw interface{}
+	if err := json.Unmarshal(data, &raw); err == nil {
+		if raw == nil {
+			*f = ""
+			return nil
+		}
+		switch v := raw.(type) {
+		case float64:
+			if v == float64(int64(v)) {
+				*f = flexibleField(fmt.Sprintf("%d", int64(v)))
+			} else {
+				*f = flexibleField(fmt.Sprintf("%g", v))
+			}
+		case bool:
+			*f = flexibleField(fmt.Sprintf("%t", v))
+		default:
+			b, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			*f = flexibleField(string(b))
+		}
+		return nil
+	}
+
+	return fmt.Errorf("cannot unmarshal %q into flexibleField", string(data))
+}
+
+type extractedTriple struct {
+	Subj flexibleField `json:"subj"`
+	Rel  flexibleField `json:"rel"`
+	Obj  flexibleField `json:"obj"`
+}
+
 type extractedPayload struct {
-	Triples []struct {
-		Subj string `json:"subj"`
-		Rel  string `json:"rel"`
-		Obj  string `json:"obj"`
-	} `json:"triples"`
+	Triples []extractedTriple `json:"triples"`
 }
 
 func (e *openaiTripleExtractor) Extract(ctx context.Context, mem *Memory) ([]*Triple, error) {
@@ -302,9 +358,9 @@ func (e *openaiTripleExtractor) Extract(ctx context.Context, mem *Memory) ([]*Tr
 		out := make([]*Triple, 0, len(parsed.Triples))
 		for _, raw := range parsed.Triples {
 			t := &Triple{
-				Subject:  strings.TrimSpace(raw.Subj),
-				Relation: strings.TrimSpace(raw.Rel),
-				Object:   strings.TrimSpace(raw.Obj),
+				Subject:  strings.TrimSpace(string(raw.Subj)),
+				Relation: strings.TrimSpace(string(raw.Rel)),
+				Object:   strings.TrimSpace(string(raw.Obj)),
 				MemoryID: mem.ID,
 				LinkType: LinkTypeExtracted,
 				Weight:   1,
