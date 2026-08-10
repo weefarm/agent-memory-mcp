@@ -1,0 +1,836 @@
+// Package config provides configuration loading for the MCP server.
+package config
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ipiton/agent-memory-mcp/internal/embedder"
+)
+
+const (
+	DefaultMaxFileBytes    = int64(2 * 1024 * 1024)
+	DefaultMaxSearchResult = 200
+	DefaultMaxDepth        = 3
+)
+
+// Config holds all MCP server configuration. Round 3 H13 grouped the former
+// flat ~55-field struct into cohesive sub-structs; a handful of cross-cutting
+// core fields remain at the top level.
+type Config struct {
+	// Core settings
+	RootPath         string   // Repository root path
+	AllowedPaths     []string // Allowlisted paths for file access
+	MaxFileBytes     int64
+	MaxSearchResults int
+	MaxDepth         int
+	OutputMode       string
+	DataPath         string // Base path for all data (default: {RootPath}/data)
+	LogPath          string // Path to diagnostic log file (default: {RootPath}/logs/mcp-diagnostics.log)
+
+	// ToolGrouping opts into the grouped MCP tool surface (T67). When true,
+	// tools/list collapses the core agent toolset into a few "meta-tools" that
+	// dispatch by a required `action` discriminator, cutting the schema payload
+	// a client loads at initialize time. tools/call always accepts both legacy
+	// names and the grouped form regardless of this flag. Env: MCP_TOOL_GROUPING.
+	ToolGrouping bool
+
+	Stats           StatsConfig
+	Memory          MemoryConfig
+	RAG             RAGConfig
+	Embeddings      EmbeddingsConfig
+	TripleExtractor TripleExtractorConfig
+	HTTP            HTTPConfig
+	Session         SessionConfig
+	Steward         StewardConfig
+	HooksDedup      HooksDedupConfig
+	Lifecycle       LifecycleConfig
+	Rerank          RerankConfig
+	Sediment        SedimentConfig
+}
+
+// StatsConfig holds MCP usage-stats logging settings.
+type StatsConfig struct {
+	Enabled    bool
+	Path       string
+	SampleRate float64
+}
+
+// MemoryConfig holds typed-memory store settings.
+type MemoryConfig struct {
+	Enabled bool
+	DBPath  string // Path to memory database (default: {DataPath}/memory-store/memories.db)
+	// PreviewRunes overrides the per-surface default truncation cap (rune-based)
+	// applied to memory content/summary fields in MCP tool responses. Default 0
+	// keeps the built-in per-surface caps (150/220/300). A positive value forces all
+	// surfaces to that limit. A negative value disables truncation entirely (full text).
+	// Env: MCP_MEMORY_PREVIEW_RUNES.
+	PreviewRunes int
+}
+
+// RAGConfig holds RAG retrieval + document-indexing settings.
+type RAGConfig struct {
+	Enabled           bool
+	MaxResults        int
+	IndexPath         string   // Path to RAG vector index (default: {DataPath}/rag-index)
+	IndexDirs         []string // Directories and files to index for RAG (relative to RootPath or absolute)
+	IndexExcludeDirs  []string // Directory names or repo-relative paths to exclude from RAG indexing
+	IndexExcludeGlobs []string // Glob patterns matched against slash-separated repo-relative paths
+	RedactSecrets     bool     // Redact common secret-like content before indexing
+	ChunkSize         int      // Characters per chunk (default: 2000)
+	ChunkOverlap      int      // Overlap between chunks (default: 200)
+	KeepNoise         bool     // MCP_RAG_KEEP_NOISE — disable noise filter (T49 slice 3)
+	AutoIndex         bool     // Auto-index on startup (default: true)
+	FileWatcher       bool     // Watch for file changes (default: true)
+	WatchInterval     time.Duration
+	DebounceDuration  time.Duration
+}
+
+// EmbeddingsConfig holds embedding provider + transport settings.
+type EmbeddingsConfig struct {
+	JinaAPIKey      string // Jina AI API key
+	OpenAIAPIKey    string // OpenAI API key (or compatible: Together, Mistral, etc.)
+	OpenAIBaseURL   string // OpenAI-compatible base URL (default: https://api.openai.com/v1)
+	OpenAIModel     string // OpenAI embedding model (default: text-embedding-3-small)
+	OllamaBaseURL   string // Ollama base URL (default: http://localhost:11434)
+	LlamaCPPBaseURL string // llama.cpp OpenAI-compatible base URL; empty = disabled. Env: LLAMACPP_BASE_URL
+	LlamaCPPModel   string // llama.cpp embedding model (default: bge-m3). Env: LLAMACPP_EMBEDDING_MODEL
+	Dimension       int    // Embedding vector dimension (default: 1024)
+	Mode            string // Embedding mode: auto or local-only
+	// Transport tuning. Defaults match the historical hardcoded values
+	// (5s / 1 retry); slow self-hosted backends need higher values.
+	Timeout    time.Duration // MCP_EMBEDDING_TIMEOUT (default: 5s)
+	MaxRetries int           // MCP_EMBEDDING_MAX_RETRIES (default: 1)
+}
+
+// TripleExtractorConfig holds the optional knowledge-graph triple extractor
+// (T50 slice 2). Errors degrade gracefully — extraction never blocks ingest.
+type TripleExtractorConfig struct {
+	Enabled bool          // MCP_TRIPLE_EXTRACTOR_ENABLED
+	BaseURL string        // MCP_TRIPLE_EXTRACTOR_BASE_URL
+	APIKey  string        // MCP_TRIPLE_EXTRACTOR_API_KEY (falls back to OPENAI_API_KEY when empty)
+	Model   string        // MCP_TRIPLE_EXTRACTOR_MODEL
+	Timeout time.Duration // MCP_TRIPLE_EXTRACTOR_TIMEOUT (default 30s)
+}
+
+// HTTPConfig holds HTTP transport settings.
+type HTTPConfig struct {
+	Mode                         string // "stdio" or "http" (default: "stdio")
+	Host                         string // HTTP bind host (default: 127.0.0.1)
+	Port                         int    // HTTP server port (default: 18080)
+	AuthToken                    string // Optional Bearer token for HTTP auth
+	InsecureAllowUnauthenticated bool   // Allow unauthenticated HTTP on non-loopback hosts
+}
+
+// SessionConfig holds background session-tracking settings.
+type SessionConfig struct {
+	TrackingEnabled    bool          // Enable automatic session tracking and background close-session orchestration
+	IdleTimeout        time.Duration // Idle timeout before auto-close
+	CheckpointInterval time.Duration // Periodic raw checkpoint interval during active sessions
+	MinEvents          int           // Minimum observed tool events before auto-close
+}
+
+// StewardConfig holds knowledge-stewardship settings.
+type StewardConfig struct {
+	Enabled            bool    // Enable knowledge stewardship service
+	Mode               string  // Policy mode: off, manual, scheduled, event_driven
+	ScheduleInterval   string  // Schedule interval (e.g. "24h")
+	DuplicateThreshold float64 // Similarity threshold for duplicate detection (default: 0.85)
+	StaleDays          int     // Days before a memory is considered stale (default: 30)
+	CanonicalMinConf   float64 // Minimum confidence for canonical promotion (default: 0.80)
+}
+
+// HooksDedupConfig holds hooks-CLI checkpoint dedup settings (T45) — prevents a
+// flood of near-duplicate session-checkpoint records from the auto-capture and
+// checkpoint hook CLI paths. MCP programmatic store_memory is unaffected.
+type HooksDedupConfig struct {
+	Disabled  bool          // Escape hatch — true disables the filter
+	Threshold float64       // Jaccard similarity at/above which a record is a duplicate (default: 0.9)
+	Window    time.Duration // How far back to scan for a recent duplicate (default: 10m)
+	MinChars  int           // Skip summaries shorter than this as "empty" (default: 100)
+}
+
+// LifecycleConfig holds task-archive sweep settings (T47, T63).
+type LifecycleConfig struct {
+	TaskArchiveRoots []string       // Colon-separated list of absolute paths. Empty = fall back to the <root>/tasks/archive convention (T63).
+	TaskSlugPattern  *regexp.Regexp // Optional regex filter for slug basenames; nil = accept all.
+
+	// ArchiveSweepEnabled runs the background archive-sweep consolidation loop
+	// (T63 zero-ops). On by default: a fresh install consolidates archived-task
+	// working memories with no configuration. Env: MCP_ARCHIVE_SWEEP_ENABLED.
+	ArchiveSweepEnabled bool
+	// ArchiveSweepInterval is the background sweep cadence. Env:
+	// MCP_ARCHIVE_SWEEP_INTERVAL (default 1h). Zero disables the loop.
+	ArchiveSweepInterval time.Duration
+}
+
+// RerankConfig holds the optional neural reranker (T44). Disabled by default;
+// the retrieval pipeline degrades gracefully on timeout or provider error.
+type RerankConfig struct {
+	Enabled   bool          // MCP_RERANK_ENABLED (default: false)
+	Provider  string        // MCP_RERANK_PROVIDER: "jina" or "disabled" (default: "disabled")
+	JinaModel string        // JINA_RERANKER_MODEL (default: jina-reranker-v2-base-multilingual)
+	Timeout   time.Duration // MCP_RERANK_TIMEOUT (default: 5s)
+	TopN      int           // MCP_RERANK_TOP_N (default: 40)
+}
+
+// SedimentConfig holds memory-sedimentation settings (T48) and T68 recall decay.
+type SedimentConfig struct {
+	Enabled bool // MCP_SEDIMENT_ENABLED (default: false)
+	// ScheduleInterval — opt-in background schedule for RunSedimentCycle. Zero =
+	// never scheduled (CLI / MCP tool only). Fires only when Enabled && interval > 0.
+	ScheduleInterval time.Duration // MCP_SEDIMENT_SCHEDULE_INTERVAL (default: 0 = disabled)
+	// RecallHalfLifeDays controls T68 exponential age decay in recall scoring:
+	// a memory one half-life old scores at half its undecayed weight. 0 (or
+	// negative) disables decay. Evergreen entries never decay regardless.
+	RecallHalfLifeDays float64 // MCP_RECALL_HALFLIFE_DAYS (default: 30; 0 = off)
+}
+
+// explicitConfigPath is set via SetExplicitConfigPath before Load()/LoadFromEnv().
+// Guarded by configPathMu (dotenv.go) — see M14.
+var explicitConfigPath string
+
+// SetExplicitConfigPath sets an explicit config file path (e.g., from --config flag).
+// When set, only this file is loaded instead of the default config search chain.
+func SetExplicitConfigPath(path string) {
+	configPathMu.Lock()
+	explicitConfigPath = path
+	configPathMu.Unlock()
+}
+
+func getExplicitConfigPath() string {
+	configPathMu.RLock()
+	defer configPathMu.RUnlock()
+	return explicitConfigPath
+}
+
+// envValues holds raw values read from environment variables before path resolution.
+type envValues struct {
+	root                             string
+	allow                            string
+	outputMode                       string
+	statsEnabled                     bool
+	statsPath                        string
+	statsSample                      float64
+	maxFileBytes                     int64
+	maxSearch                        int
+	maxDepth                         int
+	ragEnabled                       bool
+	ragMaxResults                    int
+	memoryEnabled                    bool
+	memoryPreviewRunes               int
+	dataPath                         string
+	ragIndexPath                     string
+	memoryDBPath                     string
+	logPath                          string
+	indexDirs                        string
+	indexExcludeDirs                 string
+	indexExcludeGlobs                string
+	redactSecrets                    bool
+	chunkSize                        int
+	chunkOverlap                     int
+	ragKeepNoise                     bool
+	tripleExtractorEnabled           bool
+	tripleExtractorBaseURL           string
+	tripleExtractorAPIKey            string
+	tripleExtractorModel             string
+	tripleExtractorTimeout           string
+	jinaAPIKey                       string
+	openaiAPIKey                     string
+	openaiBaseURL                    string
+	openaiModel                      string
+	ollamaBaseURL                    string
+	llamaCPPBaseURL                  string
+	llamaCPPModel                    string
+	embeddingDimension               int
+	embeddingMode                    string
+	embeddingTimeout                 string
+	embeddingMaxRetries              int
+	autoIndex                        bool
+	fileWatcher                      bool
+	watchInterval                    string
+	debounceDuration                 string
+	httpMode                         string
+	httpHost                         string
+	httpPort                         int
+	httpAuthToken                    string
+	httpInsecureAllowUnauthenticated bool
+	sessionTrackingEnabled           bool
+	sessionIdleTimeout               string
+	sessionCheckpointInterval        string
+	sessionMinEvents                 int
+	stewardEnabled                   bool
+	stewardMode                      string
+	stewardScheduleInterval          string
+	stewardDuplicateThreshold        float64
+	stewardStaleDays                 int
+	stewardCanonicalMinConf          float64
+	checkpointDedupDisabled          bool
+	checkpointDedupThreshold         float64
+	checkpointDedupWindow            string
+	checkpointDedupMinChars          int
+	taskArchiveRoots                 string
+	taskSlugPattern                  string
+	archiveSweepEnabled              bool
+	archiveSweepInterval             string
+	rerankEnabled                    bool
+	rerankProvider                   string
+	jinaRerankerModel                string
+	rerankTimeout                    string
+	rerankTopN                       int
+	sedimentEnabled                  bool
+	sedimentScheduleInterval         string
+	recallHalfLifeDays               float64
+	toolGrouping                     bool
+}
+
+// loadEnv loads dotenv files and reads all configuration from environment variables.
+func loadEnv() (envValues, error) {
+	if err := loadDotEnvFiles(getExplicitConfigPath()); err != nil {
+		return envValues{}, err
+	}
+	return readEnvValues()
+}
+
+// readEnvValues reads all configuration from current environment variables.
+// A variable that is set but unparseable (typo) makes the whole load fail via
+// the envScan error aggregation (Round 3 M13) rather than silently defaulting.
+func readEnvValues() (envValues, error) {
+	s := &envScan{}
+	ev := envValues{
+		root:                             EnvOrDefault("MCP_ROOT", ""),
+		allow:                            EnvOrDefault("MCP_ALLOW_DIRS", ""),
+		outputMode:                       normalizeOutputMode(EnvOrDefault("MCP_STDIO_MODE", "")),
+		statsEnabled:                     s.Bool("MCP_STATS_ENABLED", false),
+		statsPath:                        EnvOrDefault("MCP_STATS_PATH", ""),
+		statsSample:                      s.Float("MCP_STATS_SAMPLE_RATE", 1),
+		maxFileBytes:                     s.Int64("MCP_MAX_FILE_BYTES", DefaultMaxFileBytes),
+		maxSearch:                        s.Int("MCP_MAX_SEARCH_RESULTS", DefaultMaxSearchResult),
+		maxDepth:                         s.Int("MCP_MAX_DEPTH", DefaultMaxDepth),
+		ragEnabled:                       s.Bool("MCP_RAG_ENABLED", true),
+		ragMaxResults:                    s.Int("MCP_RAG_MAX_RESULTS", 10),
+		memoryEnabled:                    s.Bool("MCP_MEMORY_ENABLED", true),
+		memoryPreviewRunes:               s.Int("MCP_MEMORY_PREVIEW_RUNES", 0),
+		dataPath:                         EnvOrDefault("MCP_DATA_PATH", ""),
+		ragIndexPath:                     EnvOrDefault("MCP_RAG_INDEX_PATH", ""),
+		memoryDBPath:                     EnvOrDefault("MCP_MEMORY_DB_PATH", ""),
+		logPath:                          EnvOrDefault("MCP_LOG_PATH", ""),
+		indexDirs:                        EnvOrDefault("MCP_INDEX_DIRS", "docs"),
+		indexExcludeDirs:                 EnvOrDefault("MCP_INDEX_EXCLUDE_DIRS", ""),
+		indexExcludeGlobs:                EnvOrDefault("MCP_INDEX_EXCLUDE_GLOBS", ""),
+		redactSecrets:                    s.Bool("MCP_REDACT_SECRETS", true),
+		chunkSize:                        s.Int("MCP_CHUNK_SIZE", 2000),
+		chunkOverlap:                     s.Int("MCP_CHUNK_OVERLAP", 200),
+		ragKeepNoise:                     s.Bool("MCP_RAG_KEEP_NOISE", false),
+		tripleExtractorEnabled:           s.Bool("MCP_TRIPLE_EXTRACTOR_ENABLED", false),
+		tripleExtractorBaseURL:           EnvOrDefault("MCP_TRIPLE_EXTRACTOR_BASE_URL", ""),
+		tripleExtractorAPIKey:            EnvOrDefault("MCP_TRIPLE_EXTRACTOR_API_KEY", ""),
+		tripleExtractorModel:             EnvOrDefault("MCP_TRIPLE_EXTRACTOR_MODEL", ""),
+		tripleExtractorTimeout:           EnvOrDefault("MCP_TRIPLE_EXTRACTOR_TIMEOUT", "120s"),
+		jinaAPIKey:                       EnvOrDefault("JINA_API_KEY", ""),
+		openaiAPIKey:                     EnvOrDefault("OPENAI_API_KEY", ""),
+		openaiBaseURL:                    EnvOrDefault("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+		openaiModel:                      EnvOrDefault("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+		ollamaBaseURL:                    EnvOrDefault("OLLAMA_BASE_URL", "http://localhost:11434"),
+		llamaCPPBaseURL:                  EnvOrDefault("LLAMACPP_BASE_URL", ""),
+		llamaCPPModel:                    EnvOrDefault("LLAMACPP_EMBEDDING_MODEL", "bge-m3"),
+		embeddingDimension:               s.Int("MCP_EMBEDDING_DIMENSION", 1024),
+		embeddingMode:                    normalizeEmbeddingMode(EnvOrDefault("MCP_EMBEDDING_MODE", "auto")),
+		embeddingTimeout:                 EnvOrDefault("MCP_EMBEDDING_TIMEOUT", "5s"),
+		embeddingMaxRetries:              s.Int("MCP_EMBEDDING_MAX_RETRIES", 1),
+		autoIndex:                        s.Bool("MCP_RAG_AUTO_INDEX", true),
+		fileWatcher:                      s.Bool("MCP_RAG_FILE_WATCHER", true),
+		watchInterval:                    EnvOrDefault("MCP_RAG_WATCH_INTERVAL", "5m"),
+		debounceDuration:                 EnvOrDefault("MCP_RAG_DEBOUNCE", "30s"),
+		httpMode:                         EnvOrDefault("MCP_HTTP_MODE", "stdio"),
+		httpHost:                         EnvOrDefault("MCP_HTTP_HOST", "127.0.0.1"),
+		httpPort:                         s.Int("MCP_HTTP_PORT", 18080),
+		httpAuthToken:                    EnvOrDefault("MCP_HTTP_AUTH_TOKEN", ""),
+		httpInsecureAllowUnauthenticated: s.Bool("MCP_HTTP_INSECURE_ALLOW_UNAUTHENTICATED", false),
+		sessionTrackingEnabled:           s.Bool("MCP_SESSION_TRACKING_ENABLED", true),
+		sessionIdleTimeout:               EnvOrDefault("MCP_SESSION_IDLE_TIMEOUT", "10m"),
+		sessionCheckpointInterval:        EnvOrDefault("MCP_SESSION_CHECKPOINT_INTERVAL", "30m"),
+		sessionMinEvents:                 s.Int("MCP_SESSION_MIN_EVENTS", 2),
+		stewardEnabled:                   s.Bool("MCP_STEWARD_ENABLED", false),
+		stewardMode:                      EnvOrDefault("MCP_STEWARD_MODE", "manual"),
+		stewardScheduleInterval:          EnvOrDefault("MCP_STEWARD_SCHEDULE_INTERVAL", "24h"),
+		stewardDuplicateThreshold:        s.Float("MCP_STEWARD_DUPLICATE_THRESHOLD", 0.85),
+		stewardStaleDays:                 s.Int("MCP_STEWARD_STALE_DAYS", 30),
+		stewardCanonicalMinConf:          s.Float("MCP_STEWARD_CANONICAL_MIN_CONFIDENCE", 0.80),
+		checkpointDedupDisabled:          s.Bool("MCP_CHECKPOINT_DEDUP_DISABLED", false),
+		checkpointDedupThreshold:         s.Float("MCP_CHECKPOINT_DEDUP_THRESHOLD", 0.9),
+		checkpointDedupWindow:            EnvOrDefault("MCP_CHECKPOINT_DEDUP_WINDOW", "10m"),
+		checkpointDedupMinChars:          s.Int("MCP_CHECKPOINT_DEDUP_MIN_CHARS", 100),
+		taskArchiveRoots:                 EnvOrDefault("MCP_TASK_ARCHIVE_ROOTS", ""),
+		taskSlugPattern:                  EnvOrDefault("MCP_TASK_SLUG_PATTERN", ""),
+		archiveSweepEnabled:              s.Bool("MCP_ARCHIVE_SWEEP_ENABLED", true),
+		archiveSweepInterval:             EnvOrDefault("MCP_ARCHIVE_SWEEP_INTERVAL", "1h"),
+		rerankEnabled:                    s.Bool("MCP_RERANK_ENABLED", false),
+		rerankProvider:                   EnvOrDefault("MCP_RERANK_PROVIDER", "disabled"),
+		jinaRerankerModel:                EnvOrDefault("JINA_RERANKER_MODEL", "jina-reranker-v2-base-multilingual"),
+		rerankTimeout:                    EnvOrDefault("MCP_RERANK_TIMEOUT", "5s"),
+		rerankTopN:                       s.Int("MCP_RERANK_TOP_N", 40),
+		sedimentEnabled:                  s.Bool("MCP_SEDIMENT_ENABLED", false),
+		sedimentScheduleInterval:         EnvOrDefault("MCP_SEDIMENT_SCHEDULE_INTERVAL", "0"),
+		recallHalfLifeDays:               s.Float("MCP_RECALL_HALFLIFE_DAYS", 30),
+		toolGrouping:                     s.Bool("MCP_TOOL_GROUPING", false),
+	}
+	if err := s.err(); err != nil {
+		return envValues{}, err
+	}
+	return ev, nil
+}
+
+// resolvePaths resolves all data paths relative to root and returns a Config.
+func resolvePaths(ev envValues) (Config, error) {
+	root := ev.root
+	if root == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return Config{}, err
+		}
+		root = cwd
+	}
+
+	var err error
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return Config{}, err
+	}
+
+	allowed := splitAllowlist(ev.allow)
+
+	dataPath := ev.dataPath
+	if dataPath == "" {
+		dataPath = filepath.Join(root, "data")
+	} else if !filepath.IsAbs(dataPath) {
+		dataPath = filepath.Join(root, dataPath)
+	}
+
+	ragIndexPath := ev.ragIndexPath
+	if ragIndexPath == "" {
+		ragIndexPath = filepath.Join(dataPath, "rag-index")
+	} else if !filepath.IsAbs(ragIndexPath) {
+		ragIndexPath = filepath.Join(root, ragIndexPath)
+	}
+
+	memoryDBPath := ev.memoryDBPath
+	if memoryDBPath == "" {
+		memoryDBPath = filepath.Join(dataPath, "memory-store", "memories.db")
+	} else if !filepath.IsAbs(memoryDBPath) {
+		memoryDBPath = filepath.Join(root, memoryDBPath)
+	}
+
+	statsPath := ev.statsPath
+	if ev.statsEnabled && statsPath == "" {
+		statsPath = filepath.Join(root, "logs", "mcp-usage.jsonl")
+	}
+
+	logPath := ev.logPath
+	if logPath == "" {
+		logPath = filepath.Join(root, "logs", "mcp-diagnostics.log")
+	} else if !filepath.IsAbs(logPath) {
+		logPath = filepath.Join(root, logPath)
+	}
+
+	indexDirsList := splitAllowlist(ev.indexDirs)
+	indexExcludeDirs := splitAllowlist(ev.indexExcludeDirs)
+	indexExcludeGlobs := splitCSV(ev.indexExcludeGlobs)
+	sessionMinEvents := ev.sessionMinEvents
+	if sessionMinEvents <= 0 {
+		sessionMinEvents = 2
+	}
+
+	cfg := Config{
+		RootPath:         root,
+		AllowedPaths:     allowed,
+		MaxFileBytes:     ev.maxFileBytes,
+		MaxSearchResults: ev.maxSearch,
+		MaxDepth:         ev.maxDepth,
+		OutputMode:       normalizeOutputMode(ev.outputMode),
+		DataPath:         dataPath,
+		LogPath:          logPath,
+		ToolGrouping:     ev.toolGrouping,
+
+		Stats: StatsConfig{
+			Enabled:    ev.statsEnabled,
+			Path:       statsPath,
+			SampleRate: ev.statsSample,
+		},
+
+		Memory: MemoryConfig{
+			Enabled:      ev.memoryEnabled,
+			DBPath:       memoryDBPath,
+			PreviewRunes: ev.memoryPreviewRunes,
+		},
+
+		RAG: RAGConfig{
+			Enabled:           ev.ragEnabled,
+			MaxResults:        ev.ragMaxResults,
+			IndexPath:         ragIndexPath,
+			IndexDirs:         indexDirsList,
+			IndexExcludeDirs:  indexExcludeDirs,
+			IndexExcludeGlobs: indexExcludeGlobs,
+			RedactSecrets:     ev.redactSecrets,
+			ChunkSize:         ev.chunkSize,
+			ChunkOverlap:      ev.chunkOverlap,
+			KeepNoise:         ev.ragKeepNoise,
+			AutoIndex:         ev.autoIndex,
+			FileWatcher:       ev.fileWatcher,
+			WatchInterval:     parseDurationOrDefault(ev.watchInterval, 5*time.Minute),
+			DebounceDuration:  parseDurationOrDefault(ev.debounceDuration, 30*time.Second),
+		},
+
+		Embeddings: EmbeddingsConfig{
+			JinaAPIKey:      ev.jinaAPIKey,
+			OpenAIAPIKey:    ev.openaiAPIKey,
+			OpenAIBaseURL:   ev.openaiBaseURL,
+			OpenAIModel:     ev.openaiModel,
+			OllamaBaseURL:   ev.ollamaBaseURL,
+			LlamaCPPBaseURL: strings.TrimSpace(ev.llamaCPPBaseURL),
+			LlamaCPPModel:   ev.llamaCPPModel,
+			Dimension:       ev.embeddingDimension,
+			Mode:            ev.embeddingMode,
+			Timeout:         parseDurationOrDefault(ev.embeddingTimeout, 5*time.Second),
+			MaxRetries:      ev.embeddingMaxRetries,
+		},
+
+		TripleExtractor: TripleExtractorConfig{
+			Enabled: ev.tripleExtractorEnabled,
+			BaseURL: ev.tripleExtractorBaseURL,
+			APIKey:  ev.tripleExtractorAPIKey,
+			Model:   ev.tripleExtractorModel,
+			Timeout: parseDurationOrDefault(ev.tripleExtractorTimeout, 120*time.Second),
+		},
+
+		HTTP: HTTPConfig{
+			Mode:                         ev.httpMode,
+			Host:                         strings.TrimSpace(ev.httpHost),
+			Port:                         ev.httpPort,
+			AuthToken:                    ev.httpAuthToken,
+			InsecureAllowUnauthenticated: ev.httpInsecureAllowUnauthenticated,
+		},
+
+		Session: SessionConfig{
+			TrackingEnabled:    ev.sessionTrackingEnabled,
+			IdleTimeout:        parseDurationOrDefault(ev.sessionIdleTimeout, 10*time.Minute),
+			CheckpointInterval: parseDurationOrDefault(ev.sessionCheckpointInterval, 30*time.Minute),
+			MinEvents:          sessionMinEvents,
+		},
+
+		Steward: StewardConfig{
+			Enabled:            resolveStewardEnabled(ev),
+			Mode:               ev.stewardMode,
+			ScheduleInterval:   ev.stewardScheduleInterval,
+			DuplicateThreshold: ev.stewardDuplicateThreshold,
+			StaleDays:          ev.stewardStaleDays,
+			CanonicalMinConf:   ev.stewardCanonicalMinConf,
+		},
+
+		HooksDedup: HooksDedupConfig{
+			Disabled:  ev.checkpointDedupDisabled,
+			Threshold: ev.checkpointDedupThreshold,
+			Window:    parseDurationOrDefault(ev.checkpointDedupWindow, 10*time.Minute),
+			MinChars:  ev.checkpointDedupMinChars,
+		},
+
+		Lifecycle: LifecycleConfig{
+			TaskArchiveRoots:     parseArchiveRoots(ev.taskArchiveRoots, root),
+			ArchiveSweepEnabled:  ev.archiveSweepEnabled,
+			ArchiveSweepInterval: parseDurationOrDefault(ev.archiveSweepInterval, time.Hour),
+		},
+
+		Rerank: RerankConfig{
+			Enabled:   ev.rerankEnabled,
+			Provider:  ev.rerankProvider,
+			JinaModel: ev.jinaRerankerModel,
+			Timeout:   parseDurationOrDefault(ev.rerankTimeout, 5*time.Second),
+			TopN:      ev.rerankTopN,
+		},
+
+		Sediment: SedimentConfig{
+			Enabled:            ev.sedimentEnabled,
+			ScheduleInterval:   parseDurationOrDefault(ev.sedimentScheduleInterval, 0),
+			RecallHalfLifeDays: ev.recallHalfLifeDays,
+		},
+	}
+	if slugPattern := strings.TrimSpace(ev.taskSlugPattern); slugPattern != "" {
+		re, err := regexp.Compile(slugPattern)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MCP_TASK_SLUG_PATTERN %q: %w", slugPattern, err)
+		}
+		cfg.Lifecycle.TaskSlugPattern = re
+	}
+	if err := validateResolvedConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// parseArchiveRoots splits a colon-separated (PATH-style) list of archive roots
+// and resolves each to an absolute path, relative to `root` if needed.
+// Empty entries are skipped; duplicates (after resolution) are dropped while
+// preserving the first occurrence. Returns nil for empty input (sweep disabled).
+func parseArchiveRoots(raw string, root string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ":")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, p)
+		}
+		p = filepath.Clean(p)
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// LoadFromEnv reads configuration only from environment variables (no flag parsing).
+// Use this for CLI subcommands that define their own flags.
+func LoadFromEnv() (Config, error) {
+	ev, err := loadEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	return resolvePaths(ev)
+}
+
+// Load reads configuration from environment variables and command-line flags.
+func Load() (Config, error) {
+	ev, err := loadEnv()
+	if err != nil {
+		return Config{}, err
+	}
+
+	flag.StringVar(&ev.root, "root", ev.root, "Repository root (defaults to current dir)")
+	flag.StringVar(&ev.allow, "allow", ev.allow, "Comma-separated allowlist of repo-relative paths")
+	flag.StringVar(&ev.outputMode, "stdio-mode", ev.outputMode, "Stdio framing: line or content-length")
+	flag.BoolVar(&ev.statsEnabled, "stats-enabled", ev.statsEnabled, "Enable MCP usage stats logging")
+	flag.StringVar(&ev.statsPath, "stats-path", ev.statsPath, "Path for MCP usage stats log (jsonl)")
+	flag.Float64Var(&ev.statsSample, "stats-sample-rate", ev.statsSample, "Sample rate for stats logging (0-1)")
+	flag.Int64Var(&ev.maxFileBytes, "max-file-bytes", ev.maxFileBytes, "Max bytes to read per file")
+	flag.IntVar(&ev.maxSearch, "max-search-results", ev.maxSearch, "Max search results")
+	flag.IntVar(&ev.maxDepth, "max-depth", ev.maxDepth, "Max directory depth for listing")
+	flag.Parse()
+
+	return resolvePaths(ev)
+}
+
+func splitAllowlist(raw string) []string {
+	parts := splitCSV(raw)
+	for i, p := range parts {
+		parts[i] = filepath.Clean(p)
+	}
+	return parts
+}
+
+func splitCSV(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// EnvOrDefault returns the value of an environment variable, or fallback if empty.
+func EnvOrDefault(key, fallback string) string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+// envScan reads typed environment variables and records a parse error for
+// every variable that is SET but unparseable, so a typo like MCP_HTTP_PORT=8O80
+// fails config load (fail-fast) instead of silently falling back to the default
+// and, e.g., binding the wrong port (Round 3 M13). Empty/unset variables use the
+// fallback without recording an error.
+type envScan struct {
+	errs []error
+}
+
+func (s *envScan) Int(key string, fallback int) int {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(val)
+	if err != nil {
+		s.errs = append(s.errs, fmt.Errorf("%s=%q: invalid integer", key, val))
+		return fallback
+	}
+	return parsed
+}
+
+func (s *envScan) Int64(key string, fallback int64) int64 {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		s.errs = append(s.errs, fmt.Errorf("%s=%q: invalid integer", key, val))
+		return fallback
+	}
+	return parsed
+}
+
+func (s *envScan) Float(key string, fallback float64) float64 {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(val, 64)
+	if err != nil {
+		s.errs = append(s.errs, fmt.Errorf("%s=%q: invalid number", key, val))
+		return fallback
+	}
+	return parsed
+}
+
+func (s *envScan) Bool(key string, fallback bool) bool {
+	val := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if val == "" {
+		return fallback
+	}
+	switch val {
+	case "1", "true", "yes", "y", "on":
+		return true
+	case "0", "false", "no", "n", "off":
+		return false
+	default:
+		s.errs = append(s.errs, fmt.Errorf("%s=%q: invalid boolean (use true/false)", key, val))
+		return fallback
+	}
+}
+
+// err aggregates every parse error collected during the scan, or nil when all
+// SET variables parsed cleanly.
+func (s *envScan) err() error {
+	if len(s.errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid environment configuration: %w", errors.Join(s.errs...))
+}
+
+// EnvInt returns an environment variable parsed as int, or fallback on error.
+func EnvInt(key string, fallback int) int {
+	return (&envScan{}).Int(key, fallback)
+}
+
+// EnvInt64 returns an environment variable parsed as int64, or fallback on error.
+func EnvInt64(key string, fallback int64) int64 {
+	return (&envScan{}).Int64(key, fallback)
+}
+
+func normalizeOutputMode(value string) string {
+	val := strings.TrimSpace(strings.ToLower(value))
+	switch val {
+	case "line", "jsonl", "newline":
+		return "line"
+	case "content-length", "header", "headers":
+		return "content-length"
+	default:
+		return ""
+	}
+}
+
+func normalizeEmbeddingMode(value string) string {
+	val := strings.TrimSpace(strings.ToLower(value))
+	switch val {
+	case "", "auto":
+		return "auto"
+	case "local-only", "local_only", "local":
+		return "local-only"
+	default:
+		return "auto"
+	}
+}
+
+// EnvBool returns an environment variable parsed as bool, or fallback on error.
+func EnvBool(key string, fallback bool) bool {
+	return (&envScan{}).Bool(key, fallback)
+}
+
+// EnvFloat returns an environment variable parsed as float64, or fallback on error.
+func EnvFloat(key string, fallback float64) float64 {
+	return (&envScan{}).Float(key, fallback)
+}
+
+func parseDurationOrDefault(s string, fallback time.Duration) time.Duration {
+	if s == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return fallback
+	}
+	return d
+}
+
+// resolveStewardEnabled determines if steward should be enabled.
+// Auto-enables in HTTP mode with memory, unless explicitly disabled via env var.
+func resolveStewardEnabled(ev envValues) bool {
+	// If user explicitly set the env var, respect it.
+	if raw := os.Getenv("MCP_STEWARD_ENABLED"); raw != "" {
+		return ev.stewardEnabled
+	}
+	// Auto-enable in HTTP mode when memory is also enabled.
+	if strings.EqualFold(ev.httpMode, "http") && ev.memoryEnabled {
+		return true
+	}
+	return ev.stewardEnabled
+}
+
+// EmbedderConfig returns the embedder.Config derived from this server config.
+func (c Config) EmbedderConfig() embedder.Config {
+	return embedder.Config{
+		JinaToken:       c.Embeddings.JinaAPIKey,
+		OpenAIToken:     c.Embeddings.OpenAIAPIKey,
+		OpenAIBaseURL:   c.Embeddings.OpenAIBaseURL,
+		OpenAIModel:     c.Embeddings.OpenAIModel,
+		OllamaBaseURL:   c.Embeddings.OllamaBaseURL,
+		LlamaCPPBaseURL: c.Embeddings.LlamaCPPBaseURL,
+		LlamaCPPModel:   c.Embeddings.LlamaCPPModel,
+		Dimension:       c.Embeddings.Dimension,
+		Mode:            c.Embeddings.Mode,
+		MaxRetries:      c.Embeddings.MaxRetries,
+		Timeout:         c.Embeddings.Timeout,
+	}
+}
+
+// BoolToString converts a bool to "true" or "false" string for logging.
+func BoolToString(b bool) string {
+	return strconv.FormatBool(b)
+}

@@ -1,0 +1,25 @@
+# Binaries
+bin/
+dist/
+/agent-memory-mcp
+*.exe
+
+# Environment (contains API keys)
+*.env
+!*.env.example
+
+# Data directories
+data/
+logs/
+.agent-memory/
+
+# macOS
+.DS_Store
+
+# IDE
+.claude/
+.idea/
+.vscode/
+
+# Go
+vendor/

@@ -467,6 +467,78 @@ func TestDocumentServiceCollectDocumentsSkipsExcludedGlob(t *testing.T) {
 	}
 }
 
+// Markdown listed in IndexDirs but living outside docs/ used to be dropped
+// without a trace: classifySourceType was called with an empty body, so its
+// "a heading is enough" branch could never fire. Operators saw the paths echoed
+// in the startup log and an index that quietly lacked them.
+func TestDocumentServiceIndexesMarkdownOutsideDocs(t *testing.T) {
+	repoRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoRoot, "memory"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "memory", "fact.md"), []byte("# Fact\nbody"), 0o644); err != nil {
+		t.Fatalf("write fact: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "AGENTS.md"), []byte("# Agents\nrules"), 0o644); err != nil {
+		t.Fatalf("write agents: %v", err)
+	}
+
+	ds := newDocumentService(docServiceConfig{
+		RepoRoot:     repoRoot,
+		IndexDirs:    []string{"memory", "AGENTS.md"},
+		ChunkSize:    2000,
+		ChunkOverlap: 200,
+	}, nil)
+
+	docs, err := ds.collectDocuments()
+	if err != nil {
+		t.Fatalf("collectDocuments: %v", err)
+	}
+
+	got := map[string]bool{}
+	for _, d := range docs {
+		got[d.Path] = true
+	}
+	for _, want := range []string{"memory/fact.md", "AGENTS.md"} {
+		if !got[want] {
+			t.Fatalf("%q missing from index; collected %v", want, got)
+		}
+	}
+}
+
+// Headless markdown counts too. Memory-style notes are frontmatter plus prose
+// with no "# " anywhere: in one live repo 52 of 58 such files looked empty to
+// the old heading heuristic. Exclusion stays the operator's lever
+// (IndexExcludeDirs / IndexExcludeGlobs), not a guess about file shape.
+func TestDocumentServiceIndexesHeadlessMarkdown(t *testing.T) {
+	repoRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoRoot, "memory"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	body := "---\nname: rent\ntype: project\n---\n\nRent is due by the 10th, in cash.\n"
+	if err := os.WriteFile(filepath.Join(repoRoot, "memory", "rent.md"), []byte(body), 0o644); err != nil {
+		t.Fatalf("write rent: %v", err)
+	}
+
+	ds := newDocumentService(docServiceConfig{
+		RepoRoot:     repoRoot,
+		IndexDirs:    []string{"memory"},
+		ChunkSize:    2000,
+		ChunkOverlap: 200,
+	}, nil)
+
+	docs, err := ds.collectDocuments()
+	if err != nil {
+		t.Fatalf("collectDocuments: %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("headless markdown produced no documents")
+	}
+	if !strings.Contains(docs[0].Content, "due by the 10th") {
+		t.Fatalf("docs[0].Content = %q, want the note body", docs[0].Content)
+	}
+}
+
 func TestBuildHybridSearchResultsIncludesTrustMetadata(t *testing.T) {
 	now := time.Now()
 	chunks := []vectorstore.Chunk{

@@ -1,0 +1,15 @@
+bin/
+data/
+logs/
+*.env
+.git/
+.github/
+.claude/
+.DS_Store
+scripts/
+docs/
+deploy/
+*.md
+!go.mod
+!go.sum
+LICENSE

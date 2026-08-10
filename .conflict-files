@@ -1,0 +1,3 @@
+ancestorEntries = ["internal/server/console.go", "internal/server/server_http_test.go"]
+ourEntries = ["internal/server/console.go", "internal/server/server_http_test.go"]
+theirEntries = ["internal/server/console.go", "internal/server/server_http_test.go"]
