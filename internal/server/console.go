@@ -96,6 +96,7 @@ func buildHTTPMux(server *MCPServer) *http.ServeMux {
 	// details about RAG/memory availability, which remain behind /health.
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
