@@ -251,6 +251,36 @@ func TestHTTPOptions(t *testing.T) {
 	}
 }
 
+func TestHealthzEndpoint(t *testing.T) {
+	s := newTestServer(t, "secret")
+	mux := buildMux(s)
+
+	// /healthz must be reachable without auth even when token is configured
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthenticated /healthz, got %d", rec.Code)
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&result); err != nil {
+		t.Fatalf("decode healthz: %v", err)
+	}
+	if result["status"] != "ok" {
+		t.Fatalf("expected status ok, got %v", result["status"])
+	}
+
+	// /healthz should reject non-GET methods
+	postReq := httptest.NewRequest(http.MethodPost, "/healthz", nil)
+	postRec := httptest.NewRecorder()
+	mux.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /healthz, got %d", postRec.Code)
+	}
+}
+
 func TestHealthEndpoint(t *testing.T) {
 	s := newTestServer(t, "secret")
 	mux := buildMux(s)
