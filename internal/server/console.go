@@ -91,6 +91,49 @@ func buildHTTPMux(server *MCPServer) *http.ServeMux {
 		writeJSON(w, http.StatusOK, resp)
 	})
 
+<<<<<<< New base: fix(extractor): tolerate non-string subj/rel/obj in LLM triple responses
+||||||| Common ancestor
+	// /healthz is an unauthenticated endpoint for Kubernetes httpGet probes.
+	// It only verifies that the HTTP server is responding and does not expose
+	// details about RAG/memory availability, which remain behind /health.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+=======
+<<<<<<< New base: fix(rag): index markdown outside docs/ instead of dropping it silently
+	// /healthz is an unauthenticated endpoint for Kubernetes httpGet probes.
+	// It only verifies that the HTTP server is responding and does not expose
+	// details about RAG/memory availability, which remain behind /health.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+||||||| Common ancestor
+=======
+	// /healthz is an unauthenticated endpoint for Kubernetes httpGet probes.
+	// It only verifies that the HTTP server is responding and does not expose
+	// details about RAG/memory availability, which remain behind /health.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+>>>>>>> Current commit: fix(server): add unauthenticated /healthz for k8s probes
+>>>>>>> Current commit: fix(server): add unauthenticated /healthz for k8s probes
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeHTTPRequest(w, r, authToken) {
 			return
