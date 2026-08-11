@@ -91,6 +91,17 @@ func buildHTTPMux(server *MCPServer) *http.ServeMux {
 		writeJSON(w, http.StatusOK, resp)
 	})
 
+	// /healthz is an unauthenticated endpoint for Kubernetes httpGet probes.
+	// It only verifies that the HTTP server is responding and does not expose
+	// details about RAG/memory availability, which remain behind /health.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeHTTPRequest(w, r, authToken) {
 			return
